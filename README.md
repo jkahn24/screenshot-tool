@@ -3,6 +3,7 @@
 A keyboard-first region capture and screen recorder for Windows: press Ctrl+Shift+P, drag a box, done.
 
 - **Three capture modes:** a single screenshot, a scrolling capture stitched into one tall image, or a screen recording saved as MP4 or GIF.
+- **Every option in one bar:** mode, shape, format and background each show their current value and open a list of all the choices. Each one also has a key, so your hands can stay on the keyboard.
 - **Presentation backdrops:** recordings can sit on a gradient backdrop (Auto, Indigo, Sunset, Light, Mono) with rounded corners and a shadow, previewed live while you select.
 - **Clipboard-ready:** every capture lands on the clipboard and in a folder, and Ctrl+Shift+V types the file path into any input, handy for chat apps and AI tools that take a path.
 
@@ -26,7 +27,7 @@ cd screenshot-tool
 powershell -ExecutionPolicy Bypass -File setup.ps1
 ```
 
-`setup.ps1` creates a `venv` in the folder and installs `requirements.txt` (Pillow, pywin32, pystray, imageio-ffmpeg). It uses the `py` launcher if present, else `python` on PATH; set the `PYTHON` environment variable to a full path to choose another one.
+`setup.ps1` creates a `venv` in the folder and installs `requirements.txt` (Pillow, pywin32, pystray, imageio-ffmpeg, numpy, pynput). It uses the `py` launcher if present, else `python` on PATH; set the `PYTHON` environment variable to a full path to choose another one.
 
 ## Run
 
@@ -44,13 +45,15 @@ venv\Scripts\pythonw.exe launcher.py
 | Anywhere | Ctrl+V | Paste the last capture (it is on the clipboard) |
 | Anywhere | Ctrl+Shift+V | Type the file path of the last capture (for 30 seconds after capturing) |
 | Capture overlay | Drag | Select a region |
-| Capture overlay | S | Cycle mode: Single, Scrollable, Recording |
-| Capture overlay | F | Recording format: MP4 or GIF |
-| Capture overlay | B / Shift+B | Cycle the backdrop forwards / backwards |
-| Capture overlay | R | Cycle a locked aspect ratio |
-| Capture overlay | Enter or Space | Confirm the selection |
-| Capture overlay | Esc | Cancel |
-| While recording | Pause / Stop buttons | Shown outside the recorded region |
+| Capture overlay | Click a section of the bar | Open its list: every mode, shape, format or background |
+| Capture overlay | Up / Down, Enter | Move through an open list and pick |
+| Capture overlay | S / Shift+S | Step through the modes: Single, Scrollable, Recording |
+| Capture overlay | F | Recording format: GIF or MP4 |
+| Capture overlay | B / Shift+B | Step through the backdrops |
+| Capture overlay | R | Step through the locked aspect ratios |
+| Capture overlay | Enter or Space | Confirm the selection (Enter only, when recording) |
+| Capture overlay | Esc | Close an open list, else cancel |
+| While recording | Pause / Stop buttons | Shown outside the recorded region; Space pauses and Enter stops while the bar has focus |
 
 ## Config
 

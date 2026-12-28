@@ -32,27 +32,6 @@ import imageio_ffmpeg
 
 CREATE_NO_WINDOW = 0x08000000
 
-# ── Encoding quality knobs ────────────────────────────────────────────────
-# How we shrink the file WITHOUT a visible quality drop, two facts driving it:
-#   1. At a fixed CRF the file size is set by the CRF value + content, NOT the
-#      preset — a slower preset spends the SAME bytes, just more wisely. So the
-#      real size lever is the CRF number (crf 23->26 ≈ 25% smaller).
-#   2. A slower preset gives better quality-per-bit, which is exactly what lets
-#      us raise the CRF a notch and NOT see it: `slow` @ crf 26 holds the
-#      perceptual quality of the old `veryfast` @ crf 23, at ~25% fewer bytes.
-# So: capture real-time at a near-transparent CRF (gdigrab can't wait on a slow
-# encoder — that would drop frames = real quality loss), then re-encode ONCE off
-# the hot path (background finalize thread) with the slow preset + higher CRF.
-# The clean CAPTURE_CRF source keeps that second pass free of generation loss.
-# Values are strings (fed straight to the ffmpeg argv). Knobs, if needed:
-#   • text looks soft  -> lower FINAL_CRF toward 23 (bigger, sharper)
-#   • want it smaller  -> raise FINAL_CRF to 28 (screen content tolerates it)
-#   • finalize too slow on 4K regions -> FINAL_PRESET = "medium"
-CAPTURE_CRF    = "18"        # near-transparent capture → clean source to compress
-CAPTURE_PRESET = "veryfast"  # real-time safe; never drops frames
-FINAL_CRF      = "26"        # visually lossless for screen/UI; ~25% under old crf 23
-FINAL_PRESET   = "slow"      # better quality-per-bit → buys back the higher CRF
-
 
 def ffmpeg_exe() -> str:
     return imageio_ffmpeg.get_ffmpeg_exe()
@@ -108,8 +87,7 @@ class RegionRecorder:
             "-video_size", f"{self.w}x{self.h}",
             "-i", "desktop",
             "-c:v", "libx264", "-pix_fmt", "yuv420p",
-            "-crf", CAPTURE_CRF, "-preset", CAPTURE_PRESET,
-            "-movflags", "+faststart",
+            "-preset", "veryfast", "-movflags", "+faststart",
             str(seg),
         ]
         self._log(f"recorder: start segment {seg.name} {self.w}x{self.h}@{self.ox},{self.oy}")
@@ -210,26 +188,6 @@ class RegionRecorder:
             pass
 
 
-def compress_mp4(in_mp4: str, out_mp4: str, log=None) -> bool:
-    """Re-encode an mp4 with the slow, size-efficient FINAL preset. Used when no
-    backdrop is applied (the backdrop path already re-encodes) so the delivered
-    file isn't the bulky real-time capture. Quality is preserved: the capture is
-    a clean CAPTURE_CRF source and this compresses it once at FINAL_CRF."""
-    _log = log or (lambda m: None)
-    cmd = [ffmpeg_exe(), "-y", "-i", in_mp4,
-           "-c:v", "libx264", "-pix_fmt", "yuv420p",
-           "-crf", FINAL_CRF, "-preset", FINAL_PRESET,
-           "-movflags", "+faststart", out_mp4]
-    _log(f"recorder: compress -> crf {FINAL_CRF} preset {FINAL_PRESET}")
-    try:
-        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                       creationflags=CREATE_NO_WINDOW, timeout=300)
-        return os.path.exists(out_mp4) and os.path.getsize(out_mp4) > 0
-    except Exception as e:
-        _log(f"recorder: compress failed ({e})")
-        return False
-
-
 def to_gif(mp4_path: str, gif_path: str, fps: int = 24, log=None) -> bool:
     """Convert an mp4 to a palette-optimised animated GIF (no dithering banding)."""
     _log = log or (lambda m: None)
@@ -281,7 +239,7 @@ def _mix(c, t, target):
     return tuple(int(c[i] + (target[i] - c[i]) * t) for i in range(3))
 
 
-def _stop(h, s, v):
+def _hsv_stop(h, s, v):
     """HSV (0-1) -> (r,g,b) 0-255."""
     r, g, b = colorsys.hsv_to_rgb(h, s, v)
     return (int(r * 255), int(g * 255), int(b * 255))
@@ -301,7 +259,7 @@ def _adaptive_colors(frame):
     colourful region and set saturation/value ourselves, guaranteeing a backdrop
     that reads clearly while the rounded clip + drop shadow still pop."""
     if frame is None:
-        return _stop(_DEFAULT_HUE, 0.45, 0.42), _stop(_DEFAULT_HUE, 0.55, 0.24)
+        return _hsv_stop(_DEFAULT_HUE, 0.45, 0.42), _hsv_stop(_DEFAULT_HUE, 0.55, 0.24)
     # Pick the hue from the most saturated dominant colour (ignore near-black
     # noise); fall back to indigo if the clip is basically greyscale.
     best_h, best_s = _DEFAULT_HUE, 0.0
@@ -313,8 +271,8 @@ def _adaptive_colors(frame):
     # Values kept high (and the gradient narrow) so that even after h264's
     # limited-range yuv encoding (which darkens) the dimmest corner still reads
     # clearly on a dark page — a visible backdrop, not a heavy vignette.
-    c1 = _stop(best_h, sat,                 0.56)   # brighter top stop
-    c2 = _stop(best_h, min(0.60, sat + 0.08), 0.42)  # deeper bottom stop
+    c1 = _hsv_stop(best_h, sat,                 0.56)   # brighter top stop
+    c2 = _hsv_stop(best_h, min(0.60, sat + 0.08), 0.42)  # deeper bottom stop
     return c1, c2
 
 
@@ -326,9 +284,9 @@ BACKDROP_STYLES = ("auto", "indigo", "sunset", "light", "mono")
 def _backdrop_colors(frame, style):
     """Two gradient stops (c1 top, c2 bottom) for the given backdrop style."""
     if style == "indigo":
-        return _stop(0.66, 0.55, 0.56), _stop(0.71, 0.62, 0.34)
+        return _hsv_stop(0.66, 0.55, 0.56), _hsv_stop(0.71, 0.62, 0.34)
     if style == "sunset":
-        return _stop(0.92, 0.55, 0.62), _stop(0.06, 0.66, 0.52)   # pink -> orange
+        return _hsv_stop(0.92, 0.55, 0.62), _hsv_stop(0.06, 0.66, 0.52)   # pink -> orange
     if style == "light":
         return (230, 232, 237), (198, 202, 212)
     if style == "mono":
@@ -430,8 +388,7 @@ def apply_backdrop(in_mp4, out_mp4, frame, tmpdir, style="auto", log=None):
           f"[1:v][rc]overlay={pad}:{pad}:format=auto,format=yuv420p[out]")
     cmd = [ffmpeg_exe(), "-y", "-i", in_mp4, "-i", bg_path, "-i", mask_path,
            "-filter_complex", fc, "-map", "[out]",
-           "-c:v", "libx264", "-pix_fmt", "yuv420p",
-           "-crf", FINAL_CRF, "-preset", FINAL_PRESET,
+           "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast",
            "-movflags", "+faststart", out_mp4]
     _log(f"recorder: backdrop {W}x{H} pad={pad} r={radius} style={style}")
     try:
@@ -468,14 +425,6 @@ def finalize(mp4_temp: str, out_path: str, fmt: str = "MP4", gif_fps: int = 24,
 
     if fmt.upper() == "GIF":
         return to_gif(src, out_path, fps=gif_fps, log=_log)
-
-    # MP4. If a backdrop was applied, `src` is already the slow-preset re-encode
-    # (apply_backdrop) — just move it. Otherwise `src` is the raw real-time
-    # capture; compress it once now to cut the file size at the same quality.
-    if src == mp4_temp:
-        if compress_mp4(src, out_path, log=_log):
-            return True
-        _log("recorder: compress failed — falling back to raw capture")
     try:
         shutil.move(src, out_path)
         return True

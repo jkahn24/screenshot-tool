@@ -2,3 +2,5 @@ Pillow
 pywin32
 pystray
 imageio-ffmpeg
+numpy
+pynput

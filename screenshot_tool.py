@@ -7,18 +7,26 @@ Escape         -> cancel in-progress capture
 System tray    -> right-click for options / exit
 """
 
+import gc
 import os
 import sys
 import time
 import queue
 import threading
 import datetime
+import shutil
 import ctypes
 from pathlib import Path
+
+# numpy (tray icon, scroll stitching) reserves a buffer per CPU thread on import:
+# ~550 MB. Nothing here does linear algebra, so one thread is enough.
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
 from PIL import Image, ImageGrab
 import pystray
 import tkinter as tk
+
+from proc_priority import use_normal_priority
 
 APP_USER_MODEL_ID = "ScreenshotTool.Launcher.1"
 
@@ -30,18 +38,32 @@ OVERLAY_COLOR = "#111111"
 BORDER_COLOR  = "#FFFFFF"
 BORDER_WIDTH  = 2
 MIN_SIZE      = 10
+_MODE_NAMES   = ("Single", "Scrollable", "Recording")   # capture modes, cycle order
 
 # ── State ─────────────────────────────────────────────────────────────────────
 last_path: str  = ""
 capturing       = False
-_capture_queue  = queue.Queue()   # main thread watches this to run captures
+_capture_queue  = queue.Queue()   # main thread watches this: capture requests (mode strings)
 _path_timer     = [None]          # timer that clears last_path after 30s
+_toast_queue    = queue.Queue()   # background threads queue toasts; main loop shows them
 
 PATH_TTL          = 30  # seconds before screenshot path is forgotten
 
-def _request_capture():
-    if not capturing:
-        _capture_queue.put(1)
+_ui_root        = None            # hidden Tk root, reused by every overlay and toast
+
+def _ui():
+    """The one Tk root (main thread only). Starting a Tk engine reads dozens of
+    files from disk, so it happens once at startup, never per capture."""
+    global _ui_root
+    if _ui_root is None:
+        _ui_root = tk.Tk()
+        _ui_root.withdraw()
+    return _ui_root
+
+def _request_capture(mode="Single"):
+    if not capturing and _capture_queue.empty():
+        _log("capture requested")
+        _capture_queue.put(mode)
 
 def _set_last_path(path: str):
     global last_path
@@ -52,11 +74,15 @@ def _set_last_path(path: str):
     t.daemon = True
     t.start()
     _path_timer[0] = t
+    _start_paste_listener()
 
 def _clear_last_path():
     global last_path
     last_path = ""
-    _path_timer[0] = None
+    if _path_timer[0]:   # a leftover timer would wipe the NEXT capture's path
+        _path_timer[0].cancel()
+        _path_timer[0] = None
+    _stop_paste_listener()
 
 # ── DPI awareness — must be set before any window is created ──────────────────
 # Without this, Windows virtualises GetSystemMetrics into logical pixels and
@@ -124,8 +150,65 @@ def beep():
         except Exception as e2:
             _log(f"beep: Beep fallback also failed ({e2})")
 
-def set_clipboard_image(file_path: str):
-    """Put the saved PNG on the clipboard via PowerShell (avoids ctypes pointer issues)."""
+def _win32_clipboard_types():
+    """Set 64-bit-safe argtypes on the clipboard APIs; returns (k32, u32)."""
+    k32 = ctypes.windll.kernel32
+    u32 = ctypes.windll.user32
+    k32.GlobalAlloc.restype    = ctypes.c_void_p
+    k32.GlobalAlloc.argtypes   = [ctypes.c_uint, ctypes.c_size_t]
+    k32.GlobalLock.restype     = ctypes.c_void_p
+    k32.GlobalLock.argtypes    = [ctypes.c_void_p]
+    k32.GlobalUnlock.argtypes  = [ctypes.c_void_p]
+    k32.GlobalFree.argtypes    = [ctypes.c_void_p]
+    u32.SetClipboardData.restype  = ctypes.c_void_p
+    u32.SetClipboardData.argtypes = [ctypes.c_uint, ctypes.c_void_p]
+    return k32, u32
+
+def _set_clipboard_bytes(data: bytes, cf: int) -> bool:
+    """Put raw bytes on the clipboard under format `cf`, retrying — another
+    app may briefly hold the clipboard open."""
+    k32, u32 = _win32_clipboard_types()
+    h   = k32.GlobalAlloc(0x0042, len(data))   # GHND = GMEM_MOVEABLE|GMEM_ZEROINIT
+    ptr = k32.GlobalLock(h)
+    ctypes.memmove(ptr, data, len(data))
+    k32.GlobalUnlock(h)
+    for _ in range(5):
+        if u32.OpenClipboard(None):
+            u32.EmptyClipboard()
+            ok = u32.SetClipboardData(cf, h)
+            u32.CloseClipboard()
+            if ok:
+                return True
+        time.sleep(0.05)
+    k32.GlobalFree(h)
+    _log(f"_set_clipboard_bytes: failed after 5 tries (cf={cf})")
+    return False
+
+def _set_clipboard_text(text: str) -> bool:
+    return _set_clipboard_bytes((text + '\0').encode('utf-16-le'), 13)  # CF_UNICODETEXT
+
+def set_clipboard_image(img) -> bool:
+    """Put a PIL image on the clipboard as CF_DIB via raw Win32."""
+    import io
+    try:
+        buf = io.BytesIO()
+        img.convert("RGB").save(buf, "BMP")
+        dib = buf.getvalue()[14:]   # strip BITMAPFILEHEADER → a valid DIB
+        return _set_clipboard_bytes(dib, 8)   # CF_DIB
+    except Exception as e:
+        _log(f"set_clipboard_image native failed ({e})")
+        return False
+
+def _copy_and_save(img, file_path):
+    """Clipboard first, straight from memory, so Ctrl+V works before the PNG is
+    written. PowerShell (which needs the file) is the fallback."""
+    copied = set_clipboard_image(img)
+    img.save(file_path, "PNG")
+    if not copied:
+        _set_clipboard_image_ps(str(file_path))
+
+def _set_clipboard_image_ps(file_path: str):
+    """Fallback: clipboard image via PowerShell (fresh process, slow but robust)."""
     import subprocess
     ps = (
         "Add-Type -AssemblyName System.Windows.Forms; "
@@ -190,27 +273,9 @@ def _paste_image_from_clipboard():
 
 def type_path(text: str):
     """Set clipboard text and paste via Ctrl+V — fully native, no subprocess."""
-    k32 = ctypes.windll.kernel32
+    if not _set_clipboard_text(text):
+        return
     u32 = ctypes.windll.user32
-
-    # Explicit 64-bit-safe types (default c_int would truncate handles on 64-bit Windows)
-    k32.GlobalAlloc.restype    = ctypes.c_void_p
-    k32.GlobalAlloc.argtypes   = [ctypes.c_uint, ctypes.c_size_t]
-    k32.GlobalLock.restype     = ctypes.c_void_p
-    k32.GlobalLock.argtypes    = [ctypes.c_void_p]
-    k32.GlobalUnlock.argtypes  = [ctypes.c_void_p]
-    u32.SetClipboardData.restype  = ctypes.c_void_p
-    u32.SetClipboardData.argtypes = [ctypes.c_uint, ctypes.c_void_p]
-
-    data = (text + '\0').encode('utf-16-le')
-    h    = k32.GlobalAlloc(0x0042, len(data))   # GHND = GMEM_MOVEABLE|GMEM_ZEROINIT
-    ptr  = k32.GlobalLock(h)
-    ctypes.memmove(ptr, data, len(data))
-    k32.GlobalUnlock(h)
-    u32.OpenClipboard(None)
-    u32.EmptyClipboard()
-    u32.SetClipboardData(13, h)                  # CF_UNICODETEXT = 13
-    u32.CloseClipboard()
 
     # Inject Ctrl+V directly via Win32 — no subprocess, no pynput Controller
     # Release Shift first: caller may still have Shift held (Ctrl+Shift+V trigger),
@@ -234,25 +299,34 @@ def _log(msg):
         if msg == "exception":
             f.write(traceback.format_exc())
 
+def _rotate_log(path, max_bytes=1_000_000, keep=200_000):
+    """Append-only logs otherwise grow forever; called once at startup."""
+    try:
+        p = Path(path)
+        if p.exists() and p.stat().st_size > max_bytes:
+            p.write_bytes(p.read_bytes()[-keep:])
+    except Exception:
+        pass
+
 # ── Overlay capture UI ────────────────────────────────────────────────────────
-def do_capture():
+def do_capture(mode="Single"):
     global capturing, last_path
 
     if capturing:
         return
     capturing = True
     try:
-        _run_capture()
+        _run_capture(initial_mode=mode)
     except Exception:
         _log("exception")
     finally:
         capturing = False   # always reset so next Ctrl+Shift+P works
 
-def _run_capture():
+def _run_capture(initial_mode="Single"):
     global last_path
 
     from PIL import ImageTk, ImageFilter
-    from PIL import ImageDraw as _IDraw
+    from capture_bar import CaptureBar
 
     SAVE_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -268,7 +342,7 @@ def _run_capture():
     sw     = _u32.GetSystemMetrics(78)
     sh     = _u32.GetSystemMetrics(79)
 
-    root = tk.Tk()
+    root = tk.Toplevel(_ui())
     root.overrideredirect(True)
     root.attributes("-topmost", True)
     root.configure(bg="black")
@@ -291,23 +365,32 @@ def _run_capture():
                .filter(ImageFilter.GaussianBlur(radius=1))
                .resize((sw, sh), Image.BILINEAR))
 
-    dim    = Image.new("RGBA", (sw, sh), (0, 0, 0, 54))
-    dimmed = Image.alpha_composite(frosted.convert("RGBA"), dim).convert("RGB")
-    dimmed_tk = ImageTk.PhotoImage(dimmed)
+    def _tint(im, rgba):
+        """`im` under a flat translucent colour. Same pixels as a full-screen
+        alpha_composite, but blended once per colour value, not per pixel."""
+        ramp = Image.merge("RGB", [Image.frombytes("L", (256, 1), bytes(range(256)))] * 3)
+        lut  = Image.alpha_composite(ramp.convert("RGBA"), Image.new("RGBA", (256, 1), rgba))
+        return im.point([v for band in lut.split()[:3] for v in band.tobytes()])
 
-    # Pre-render both a dark and light grid — redraw() picks based on the actual crop region
+    dimmed_tk = ImageTk.PhotoImage(_tint(frosted, (0, 0, 0, 54)))
+
+    # Dark and light grid, each built when redraw() first needs it (it picks by
+    # the brightness of the actual crop region)
     GRID    = 46
     _GRID_A = 13   # 5% opacity (13/255)
     def _make_grid(r, g, b):
-        ol = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
-        d  = _IDraw.Draw(ol)
+        lines = _tint(display_img, (r, g, b, _GRID_A))
+        out   = display_img.copy()
         for _x in range(GRID, sw, GRID):
-            d.line([(_x, 0), (_x, sh)], fill=(r, g, b, _GRID_A), width=1)
+            out.paste(lines.crop((_x, 0, _x + 1, sh)), (_x, 0))
         for _y in range(GRID, sh, GRID):
-            d.line([(0, _y), (sw, _y)], fill=(r, g, b, _GRID_A), width=1)
-        return Image.alpha_composite(display_img.convert("RGBA"), ol).convert("RGB")
-    display_grid_dark  = _make_grid(0, 0, 0)        # dark lines for bright backgrounds
-    display_grid_light = _make_grid(255, 255, 255)   # light lines for dark backgrounds
+            out.paste(lines.crop((0, _y, sw, _y + 1)), (0, _y))
+        return out
+    _grids = {}
+    def _grid(c):
+        if c not in _grids:
+            _grids[c] = _make_grid(c, c, c)
+        return _grids[c]
 
     canvas = tk.Canvas(root, highlightthickness=0, bd=0, cursor="crosshair", bg="black")
     canvas.pack(fill="both", expand=True)
@@ -331,76 +414,7 @@ def _run_capture():
     _pill_txt = canvas.create_text(0, 0, text="", fill="white",
                                    font=FONT, state="hidden")
 
-    # ── 5. WhisperWin-style floating HUD bar ───────────────────────────────────
-    HUD_W  = 620
-    HUD_H  = 54
-    HUD_R  = 14
-    HUD_X  = (sw - HUD_W) // 2
-    HUD_Y  = 36
-    HUD_CY = HUD_Y + HUD_H // 2
-    hud_pos = [HUD_X, HUD_Y]   # mutable — updated as cursor moves between monitors
-
-    # Glass background: crop frosted screenshot at HUD pos, extra blur, dark tint
-    _hx1, _hy1 = max(0, HUD_X), max(0, HUD_Y)
-    _hx2, _hy2 = min(sw, HUD_X + HUD_W), min(sh, HUD_Y + HUD_H)
-    _hud_crop  = (frosted.crop((_hx1, _hy1, _hx2, _hy2))
-                  .filter(ImageFilter.GaussianBlur(radius=8)))
-    _hud_base  = Image.new("RGBA", (HUD_W, HUD_H), (0, 0, 0, 0))
-    _hud_base.paste(_hud_crop.convert("RGBA"), (0, 0))
-    _hud_ov    = Image.new("RGBA", (HUD_W, HUD_H), (0, 0, 0, 0))
-    _hd        = _IDraw.Draw(_hud_ov)
-    _hd.rounded_rectangle([0, 0, HUD_W - 1, HUD_H - 1], radius=HUD_R,
-                           fill=(12, 12, 18, 218))
-    _hd.rounded_rectangle([0, 0, HUD_W - 1, HUD_H - 1], radius=HUD_R,
-                           outline=(85, 85, 100, 200), width=1)
-    _hud_img   = Image.alpha_composite(_hud_base, _hud_ov)
-    _hud_photo = ImageTk.PhotoImage(_hud_img)
-    canvas.create_image(HUD_X, HUD_Y, anchor="nw", image=_hud_photo, tags="hud")
-    canvas._hud = _hud_photo
-
-    _dx = HUD_X + 22
-    canvas.create_oval(_dx - 5, HUD_CY - 5, _dx + 5, HUD_CY + 5,
-                       fill="#FF453A", outline="", tags="hud")
-
-    _mode_id = canvas.create_text(HUD_X + 36, HUD_CY, text="Single", anchor="w",
-                                   fill="white", font=("Segoe UI", 12), tags="hud")
-
-    canvas.create_text(HUD_X + 152, HUD_CY, text="S",
-                       fill="#4A4A4A", font=("Segoe UI", 10), tags="hud")
-
-    # Aspect-ratio lock indicator (all modes). Grey "Free R" when unlocked;
-    # amber "16:9 R" / "9:16 R" / … when a ratio is active. R cycles it.
-    _ratio_id = canvas.create_text(HUD_X + 184, HUD_CY, text="Free R", anchor="w",
-                                   fill="#555560", font=("Segoe UI", 11), tags="hud")
-
-    # Recording-mode indicators — format (F) and backdrop (B). Placed in the gap
-    # between the centred confirm hint (~HUD_W/2) and the Esc/Cancel cluster so
-    # they never overlap the "↵ record" copy or each other.
-    _fmt_id = canvas.create_text(HUD_X + 350, HUD_CY, text="GIF F", anchor="w",
-                                  fill="#E0B341", font=("Segoe UI", 11),
-                                  state="hidden", tags="hud")
-    _bg_id  = canvas.create_text(HUD_X + 402, HUD_CY, text="BG B", anchor="w",
-                                  fill="#E0B341", font=("Segoe UI", 11),
-                                  state="hidden", tags="hud")
-
-    _sep_x = HUD_X + HUD_W - 94
-    canvas.create_line(_sep_x, HUD_Y + 14, _sep_x, HUD_Y + HUD_H - 14,
-                       fill="#3A3A3A", width=1, tags="hud")
-
-    canvas.create_text(HUD_X + HUD_W - 18, HUD_CY, text="Cancel", anchor="e",
-                       fill="#888888", font=("Segoe UI", 11), tags=("hud", "hud_cancel"))
-    canvas.create_text(_sep_x - 10, HUD_CY, text="Esc", anchor="e",
-                       fill="#3A3A3A", font=("Segoe UI", 10), tags="hud")
-
-    _confirm_id = canvas.create_text(HUD_X + HUD_W // 2 - 20, HUD_CY,
-                                      text="↵  capture", anchor="center",
-                                      fill="#AAAAAA", font=("Segoe UI", 11),
-                                      state="hidden", tags="hud")
-
-    root.update()
-    _log("overlay rendered")
-
-    # ── Monitor detection for dynamic HUD positioning ─────────────────────────
+    # ── 5. Monitor detection: the bar follows the pointer between monitors ─────────────────────────
     class _MRECT(ctypes.Structure):
         _fields_ = [("left", ctypes.c_long), ("top",  ctypes.c_long),
                     ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
@@ -410,33 +424,20 @@ def _run_capture():
     class _MPOINT(ctypes.Structure):
         _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
 
-    _last_hud_mon = [None]
-
     def _reposition_hud(cx, cy):
-        """Move the HUD to the top-centre of whichever monitor cx,cy is on."""
+        """Move the bar to the centre of whichever monitor cx,cy is on."""
         sx, sy = cx + virt_x, cy + virt_y
         hmon = _u32.MonitorFromPoint(_MPOINT(sx, sy), 2)  # MONITOR_DEFAULTTONEAREST
         info = _MINFO()
         info.cbSize = ctypes.sizeof(_MINFO)
         _u32.GetMonitorInfoW(hmon, ctypes.byref(info))
         r = info.rcMonitor
-        mon_key = (r.left, r.top, r.right, r.bottom)
-        if mon_key == _last_hud_mon[0]:
-            return
-        _last_hud_mon[0] = mon_key
-        cl      = r.left  - virt_x   # monitor rect in canvas coords
-        ct      = r.top   - virt_y
-        mon_w   = r.right - r.left
-        new_hx  = cl + (mon_w - HUD_W) // 2
-        new_hy  = ct + 36
-        dx, dy  = new_hx - hud_pos[0], new_hy - hud_pos[1]
-        if dx != 0 or dy != 0:
-            canvas.move("hud", dx, dy)
-            hud_pos[0] = new_hx
-            hud_pos[1] = new_hy
+        bar.to_monitor((r.left - virt_x, r.top - virt_y, r.right - virt_x, r.bottom - virt_y))
 
+    if initial_mode not in _MODE_NAMES:
+        initial_mode = "Single"
     state      = {"x1": 0, "y1": 0, "x2": 0, "y2": 0,
-                  "done": False, "cancelled": False, "mode": "Single",
+                  "done": False, "cancelled": False, "mode": initial_mode,
                   "has_sel": False, "fmt": "GIF", "backdrop": "auto", "bd_i": 1,
                   "ratio": None, "ratio_i": 0}
     crop_ref   = [None]
@@ -446,46 +447,37 @@ def _run_capture():
     CORNER_HIT = 14       # px radius for corner hit detection
     EDGE_HIT   = 8        # px tolerance for border hit detection
 
-    def _in_hud(ex, ey):
-        return hud_pos[0] <= ex <= hud_pos[0] + HUD_W and hud_pos[1] <= ey <= hud_pos[1] + HUD_H
-
-    _MODE_CYCLE = ["Single", "Scrollable", "Recording"]
+    _MODE_CYCLE = list(_MODE_NAMES)
+    _FORMATS    = ("GIF", "MP4")
     # Backdrop looks cycled with B (Shift+B backwards). "Off" = None; the rest
     # are recorder style names so the preview and the export render identically.
     _BACKDROP_CYCLE = [("Off", None), ("Auto", "auto"), ("Indigo", "indigo"),
                        ("Sunset", "sunset"), ("Light", "light"), ("Mono", "mono")]
 
-    def _refresh_mode_ui():
-        rec = state["mode"] == "Recording"
-        vis = "normal" if rec else "hidden"
-        canvas.itemconfig(_fmt_id, text=state["fmt"] + " F", state=vis)
-        canvas.itemconfig(_bg_id,  text=_BACKDROP_CYCLE[state["bd_i"]][0] + " B",
-                          state=vis,
-                          fill="#E0B341" if state["backdrop"] else "#555560")
-        canvas.itemconfig(_confirm_id, text=("↵  record" if rec else "↵  capture"))
-
-    def _toggle_mode(event=None):
-        i = (_MODE_CYCLE.index(state["mode"]) + 1) % len(_MODE_CYCLE)
+    def _set_mode(i):
         state["mode"] = _MODE_CYCLE[i]
-        canvas.itemconfig(_mode_id, text=state["mode"])
-        _refresh_mode_ui()
+        bar.refresh()
         _show_backdrop_preview()
+
+    def _toggle_mode(event=None, step=1):
+        _set_mode((_MODE_CYCLE.index(state["mode"]) + step) % len(_MODE_CYCLE))
+
+    def _set_fmt(i):
+        state["fmt"] = _FORMATS[i]
+        bar.refresh()
 
     def _toggle_fmt(event=None):
-        if state["mode"] != "Recording":
-            return
-        state["fmt"] = "GIF" if state["fmt"] == "MP4" else "MP4"
-        _refresh_mode_ui()
+        if state["mode"] == "Recording":
+            _set_fmt(1 - _FORMATS.index(state["fmt"]))
+
+    def _set_backdrop(i):
+        state["bd_i"], state["backdrop"] = i, _BACKDROP_CYCLE[i][1]
+        bar.refresh()
+        _show_backdrop_preview()
 
     def _cycle_backdrop(event=None, step=1):
-        if state["mode"] != "Recording":
-            return
-        state["bd_i"] = (state["bd_i"] + step) % len(_BACKDROP_CYCLE)
-        label, style = _BACKDROP_CYCLE[state["bd_i"]]
-        state["backdrop"] = style
-        canvas.itemconfig(_bg_id, text=label + " B",
-                          fill="#E0B341" if style else "#555560")
-        _show_backdrop_preview()
+        if state["mode"] == "Recording":
+            _set_backdrop((state["bd_i"] + step) % len(_BACKDROP_CYCLE))
 
     # ── Aspect-ratio lock ─────────────────────────────────────────────────────
     _RATIO_CYCLE = [("Free", None), ("16:9", 16 / 9), ("9:16", 9 / 16),
@@ -511,11 +503,12 @@ def _run_capture():
         return int(round(ax + sx * w)), int(round(ay + sy * h))
 
     def _cycle_ratio(event=None):
-        state["ratio_i"] = (state["ratio_i"] + 1) % len(_RATIO_CYCLE)
-        name, val = _RATIO_CYCLE[state["ratio_i"]]
-        state["ratio"] = val
-        canvas.itemconfig(_ratio_id, text=name + " R",
-                          fill="#E0B341" if val else "#555560")
+        _set_ratio((state["ratio_i"] + 1) % len(_RATIO_CYCLE))
+
+    def _set_ratio(i):
+        val = _RATIO_CYCLE[i][1]
+        state["ratio_i"], state["ratio"] = i, val
+        bar.refresh()
         # Reshape an existing selection to the new ratio, top-left anchored.
         if state["has_sel"] and val:
             lx_, ty_, rx_, by_ = _norm()
@@ -567,7 +560,7 @@ def _run_capture():
         try:
             _region = display_img.crop((lx, ty, rx, by))
             _bright = sum(_region.resize((8, 8), Image.BOX).convert("L").getdata()) / 64
-            src   = display_grid_dark if _bright > 150 else display_grid_light
+            src   = _grid(0 if _bright > 150 else 255)   # dark lines on bright areas
             crop  = src.crop((lx, ty, rx, by))
             photo = ImageTk.PhotoImage(crop)
             crop_ref[0] = photo
@@ -593,6 +586,7 @@ def _run_capture():
             canvas.coords(_pill_bg, px, py, px + pw, py + ph)
             canvas.itemconfig(_pill_bg, state="normal")
             canvas.coords(_pill_txt, px + pw // 2, py + ph // 2)
+        bar.dodge(lx, ty, rx, by)
 
     def _show_backdrop_preview():
         """Recording + backdrop: render the real backdrop (gradient + shadow +
@@ -619,13 +613,15 @@ def _run_capture():
             canvas.itemconfig(_bd_preview, state="hidden")
 
     def confirm(event=None):
+        if bar.enter():      # a list is open: Enter picks from it
+            return
         state["done"] = True
         root.quit()
 
     def _space_confirm(event=None):
         # In Recording mode, Space is reserved for pause during the recording
         # phase, so it must NOT confirm/start here. Enter starts recording.
-        if state["mode"] != "Recording":
+        if not bar.enter() and state["mode"] != "Recording":
             confirm()
 
     def _bind_initial():
@@ -633,7 +629,7 @@ def _run_capture():
         canvas.bind("<ButtonPress-1>",   on_press)
         canvas.bind("<B1-Motion>",       on_drag)
         canvas.bind("<ButtonRelease-1>", on_release)
-        canvas.bind("<Motion>",          lambda e: _reposition_hud(e.x, e.y))
+        canvas.bind("<Motion>",          on_motion)
 
     def _bind_adjust():
         canvas.bind("<ButtonPress-1>",   post_press)
@@ -642,27 +638,40 @@ def _run_capture():
         canvas.bind("<Motion>",          post_motion)
 
     # ── Initial selection drag ─────────────────────────────────────────────────
+    # bar.held is set while the button went down on the bar: that drag and
+    # release belong to the bar, not to a selection.
+    def on_motion(e):
+        _reposition_hud(e.x, e.y)
+        canvas.config(cursor=bar.motion(e.x, e.y) or "crosshair")
+
     def on_press(e):
         _reposition_hud(e.x, e.y)
-        if _in_hud(e.x, e.y):
-            _toggle_mode()
+        if bar.press(e.x, e.y):
             return
         state["x1"] = state["x2"] = e.x
         state["y1"] = state["y2"] = e.y
 
     def on_drag(e):
+        if bar.held:
+            bar.motion(e.x, e.y)
+            return
         state["x2"], state["y2"] = _con_ratio(state["x1"], state["y1"], e.x, e.y)
         redraw(min(state["x1"], state["x2"]), min(state["y1"], state["y2"]),
                max(state["x1"], state["x2"]), max(state["y1"], state["y2"]))
 
     def on_release(e):
-        state["x2"], state["y2"] = e.x, e.y
+        if bar.release(e.x, e.y):
+            return
+        # Apply the ratio lock here too — on_drag constrains the preview, so
+        # taking the raw cursor position would capture a different rect than
+        # the one on screen.
+        state["x2"], state["y2"] = _con_ratio(state["x1"], state["y1"], e.x, e.y)
         lx_, rx_ = min(state["x1"], state["x2"]), max(state["x1"], state["x2"])
         ty_, by_ = min(state["y1"], state["y2"]), max(state["y1"], state["y2"])
         if rx_ - lx_ < MIN_SIZE or by_ - ty_ < MIN_SIZE:
             return
         state["has_sel"] = True
-        canvas.itemconfig(_confirm_id, state="normal")
+        bar.refresh()
         root.bind("<Return>", confirm)
         root.bind("<space>",  _space_confirm)
         _bind_adjust()
@@ -671,8 +680,7 @@ def _run_capture():
     # ── Post-selection: corner/edge resize, move, or start a new drag ─────────
     def post_press(e):
         _reposition_hud(e.x, e.y)
-        if _in_hud(e.x, e.y):
-            _toggle_mode()
+        if bar.press(e.x, e.y):
             return
         ci = _corner_at(e.x, e.y)
         if ci is not None:
@@ -698,7 +706,7 @@ def _run_capture():
         # Clicked outside — clear and start a new selection
         drag_ci[0] = None
         state["has_sel"] = False
-        canvas.itemconfig(_confirm_id, state="hidden")
+        bar.refresh()
         for c in _corners:
             canvas.itemconfig(c, state="hidden")
         canvas.itemconfig(_sel_img,  state="hidden")
@@ -711,6 +719,9 @@ def _run_capture():
         _bind_initial()
 
     def post_drag(e):
+        if bar.held:
+            bar.motion(e.x, e.y)
+            return
         ci = drag_ci[0]
         if ci == 'move':
             dx = e.x - drag_start[0][0]
@@ -747,6 +758,8 @@ def _run_capture():
                max(state["x1"], state["x2"]), max(state["y1"], state["y2"]))
 
     def post_release(e):
+        if bar.release(e.x, e.y):
+            return
         ci = drag_ci[0]
         drag_ci[0] = None
         if ci is None:
@@ -755,15 +768,16 @@ def _run_capture():
         ty_, by_ = min(state["y1"], state["y2"]), max(state["y1"], state["y2"])
         if rx_ - lx_ >= MIN_SIZE and by_ - ty_ >= MIN_SIZE:
             state["has_sel"] = True
-            canvas.itemconfig(_confirm_id, state="normal")
             _show_backdrop_preview()
-        else:
-            canvas.itemconfig(_confirm_id, state="hidden")
 
     def post_motion(e):
         _reposition_hud(e.x, e.y)
         if drag_ci[0] is not None:
             return  # keep cursor stable during active drag
+        over = bar.motion(e.x, e.y)
+        if over:
+            canvas.config(cursor=over)
+            return
         ci = _corner_at(e.x, e.y)
         if ci is not None:
             canvas.config(cursor=("size_nw_se", "size_ne_sw", "size_ne_sw", "size_nw_se")[ci])
@@ -776,42 +790,66 @@ def _run_capture():
         if _inside_sel(e.x, e.y):
             canvas.config(cursor="fleur")
             return
-        if _in_hud(e.x, e.y):
-            canvas.config(cursor="hand2")
-            return
         canvas.config(cursor="crosshair")
 
+    esc_used = [False]   # this Esc press closed a list; it must not also cancel
+
     def on_escape(e=None):
+        if esc_used[0]:
+            return
+        if bar.menu:
+            bar.close()
+            esc_used[0] = True
+            return
+        cancel()
+
+    def cancel():
         state["cancelled"] = True
         root.quit()
 
     def poll_escape():
+        if not root.winfo_exists():   # overlay closed — the shared Tk root lives on
+            return
         if ctypes.windll.user32.GetAsyncKeyState(0x1B) & 0x8000:
             on_escape()
-            return
+            if state["cancelled"]:
+                return
+        else:
+            esc_used[0] = False
         try:
             root.after(50, poll_escape)
         except Exception:
             pass
 
-    canvas.tag_bind("hud_cancel", "<ButtonPress-1>", lambda e: on_escape())
-    canvas.bind("<ButtonPress-1>",   on_press)
-    canvas.bind("<B1-Motion>",       on_drag)
-    canvas.bind("<ButtonRelease-1>", on_release)
-    canvas.bind("<Motion>",          lambda e: _reposition_hud(e.x, e.y))
+    bar = CaptureBar(canvas, frosted, _u32.GetDpiForSystem() / 96, [
+        ("mode", "Mode", "S", _MODE_CYCLE, lambda: _MODE_CYCLE.index(state["mode"]), _set_mode, lambda: True),
+        ("shape", "Shape", "R", [n for n, _ in _RATIO_CYCLE], lambda: state["ratio_i"], _set_ratio, lambda: True),
+        ("format", "Format", "F", _FORMATS, lambda: _FORMATS.index(state["fmt"]), _set_fmt,
+         lambda: state["mode"] == "Recording"),
+        ("background", "Background", "B", [n for n, _ in _BACKDROP_CYCLE], lambda: state["bd_i"], _set_backdrop,
+         lambda: state["mode"] == "Recording"),
+    ], lambda: state["has_sel"], cancel, confirm)
+    _reposition_hud(root.winfo_pointerx() - virt_x, root.winfo_pointery() - virt_y)
+    root.update()
+    _log("overlay rendered")
+    _bind_initial()
     root.bind("<Escape>",            on_escape)
     root.bind("<s>",                 _toggle_mode)
-    root.bind("<S>",                 _toggle_mode)
+    root.bind("<S>",                 lambda e: _toggle_mode(step=-1))
     root.bind("<f>",                 _toggle_fmt)
     root.bind("<F>",                 _toggle_fmt)
     root.bind("<b>",                 _cycle_backdrop)
     root.bind("<B>",                 lambda e: _cycle_backdrop(step=-1))
     root.bind("<r>",                 _cycle_ratio)
     root.bind("<R>",                 _cycle_ratio)
+    root.bind("<Up>",                lambda e: bar.arrow(-1))
+    root.bind("<Down>",              lambda e: bar.arrow(1))
+    root.bind("<Return>",            lambda e: bar.enter())   # confirm, once there is an area
     root.focus_force()
     root.after(200, poll_escape)
 
     root.mainloop()
+    bar.stop()
 
     # Read state BEFORE modifying the overlay
     done      = state["done"]
@@ -846,9 +884,9 @@ def _run_capture():
         canvas.create_rectangle(lx, ty, rx, by, fill="black", outline="")
         root.update()
 
-        frames = _do_scrollable_capture(lx, ty, rx, by, virt_x, virt_y, scale_x, scale_y,
-                                         root, canvas, None,
-                                         on_bottom_confirmed=None)
+        frames, truncated = _do_scrollable_capture(
+            lx, ty, rx, by, virt_x, virt_y, scale_x, scale_y,
+            root, canvas, None, on_bottom_confirmed=None)
         try: root.destroy()
         except Exception: pass
         if not frames:
@@ -858,12 +896,13 @@ def _run_capture():
         ts        = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
         file_path = SAVE_DIR / f"{ts}_screenshot.png"
         _set_last_path(str(file_path))
+        title = "Screenshot saved" + (" — hit frame limit, page truncated" if truncated else "")
         if len(frames) == 1:
-            frames[0].save(file_path, "PNG")
-            set_clipboard_image(str(file_path))
+            _copy_and_save(frames[0], file_path)
+            _toast_queue.put((title, _toast_subtitle(), str(file_path)))
         else:
             threading.Thread(target=_stitch_and_save,
-                             args=(frames, file_path), daemon=True).start()
+                             args=(frames, file_path, truncated), daemon=True).start()
         return
     elif mode == "Recording":
         # Keep the overlay alive — _run_record reuses it (dim surround + a
@@ -879,18 +918,22 @@ def _run_capture():
         _log(f"crop box physical: {crop_box}")
         img = full_img.crop(crop_box)
 
-    beep()   # fire before PNG save — PIL compression starves audio thread if called after
+    # fire before PNG save — PIL compression starves audio thread if called after
+    threading.Thread(target=beep, daemon=True).start()
     ts        = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
     file_path = SAVE_DIR / f"{ts}_screenshot.png"
-    img.save(file_path, "PNG")
-    set_clipboard_image(str(file_path))
+    _copy_and_save(img, file_path)
+    _log("copied and saved")
     _set_last_path(str(file_path))
+    # Queued, not shown here: `capturing` is still True, and a press during the
+    # toast would be ignored instead of dismissing it and starting a capture.
+    _toast_queue.put(("Screenshot saved", _toast_subtitle(), str(file_path)))
 
 def _do_scrollable_capture(lx, ty, rx, by, virt_x, virt_y, scale_x, scale_y,
                             overlay_root=None, overlay_canvas=None, status_id=None,
                             on_bottom_confirmed=None):
     """Auto-scroll the selected region and stitch frames into one tall image."""
-    import time
+    import numpy as np
     from PIL import ImageChops
 
     u32 = ctypes.windll.user32
@@ -901,11 +944,12 @@ def _do_scrollable_capture(lx, ty, rx, by, virt_x, virt_y, scale_x, scale_y,
     p_rx, p_by = int(rx * scale_x), int(by * scale_y)
     region_h   = by - ty
 
-    # Target scroll ≈ 30% of selection height per step to guarantee overlap.
-    # Worst-case browser scroll rate ≈ 120px per notch → NOTCHES = region_h // (3 * 120).
-    # Capped 1–8 so short frames always use 1 notch and large frames stay fast.
-    NOTCHES = max(1, min(8, region_h // 200))
-    MAX_FRAMES = 60
+    # Target scroll ≈ 40% of selection height per step (browser ≈ 120px per
+    # notch) so consecutive frames keep ≥60% overlap for the stitcher. The old
+    # //200 formula actually stepped ~60% of the height — a thin overlap that
+    # made seam detection fragile, especially at the partial final scroll.
+    NOTCHES = max(1, min(8, region_h // 300))
+    MAX_FRAMES = 120   # 60 was exhaustible by long pages + short regions (tail lost)
 
     def _status(text):
         if overlay_root and overlay_canvas and status_id:
@@ -961,7 +1005,8 @@ def _do_scrollable_capture(lx, ty, rx, by, virt_x, virt_y, scale_x, scale_y,
         else:
             u32.mouse_event(0x0800, 0, 0, ctypes.c_long(120).value, 0)
 
-    frames = []
+    frames    = []
+    truncated = False
 
     for i in range(MAX_FRAMES):
         grab  = ImageGrab.grab(all_screens=True)
@@ -969,20 +1014,29 @@ def _do_scrollable_capture(lx, ty, rx, by, virt_x, virt_y, scale_x, scale_y,
 
         if frames:
             diff = ImageChops.difference(frames[-1], frame)
-            diff_score = sum(diff.convert("L").getdata()) if diff.getbbox() else 0
+            diff_score = int(np.asarray(diff.convert("L")).sum(dtype=np.uint64)) if diff.getbbox() else 0
             threshold  = (p_rx - p_lx) * (p_by - p_ty) * 0.0005 * 255
             if diff_score > 0:
                 _log(f"scrollable: frame {i} score={diff_score:.0f} threshold={threshold:.0f}")
             if diff_score < threshold:
-                # Looks like bottom — retry scroll once to rule out dropped events
-                for _ in range(NOTCHES * 2):
-                    _scroll_down()
-                    time.sleep(0.02)
-                time.sleep(0.5)
-                retry_grab  = ImageGrab.grab(all_screens=True)
-                retry_frame = retry_grab.crop((p_lx, p_ty, p_rx, p_by))
-                retry_diff  = ImageChops.difference(frame, retry_frame)
-                if not retry_diff.getbbox():
+                # Looks like bottom — but a lazy-loading page, an unsettled
+                # smooth-scroll animation, or a dropped wheel event can fake
+                # this. Confirm with up to TWO patient retries (single-step
+                # scroll + 0.8s settle); the old single 0.5s check cut off
+                # tails that were still loading in.
+                retry_frame = None
+                page_moved  = False
+                for _attempt in range(2):
+                    for _ in range(NOTCHES):
+                        _scroll_down()
+                        time.sleep(0.02)
+                    time.sleep(0.8)
+                    retry_grab  = ImageGrab.grab(all_screens=True)
+                    retry_frame = retry_grab.crop((p_lx, p_ty, p_rx, p_by))
+                    if ImageChops.difference(frame, retry_frame).getbbox():
+                        page_moved = True
+                        break
+                if not page_moved:
                     _log(f"scrollable: bottom confirmed at frame {i} diff_score={diff_score:.0f}")
                     # Only append if this frame has new content vs the previous.
                     # diff_score==0  → pixel-perfect duplicate → skip (adds nothing).
@@ -992,7 +1046,9 @@ def _do_scrollable_capture(lx, ty, rx, by, virt_x, virt_y, scale_x, scale_y,
                     if on_bottom_confirmed:
                         on_bottom_confirmed()   # fire beep at the moment of capture
                     break
-                # Scroll landed on retry — treat retry_frame as the next frame
+                # Scroll landed on retry — treat retry_frame as the next frame.
+                # Retries use SINGLE steps: the old 2× burst could displace the
+                # page two steps at once, past the stitcher's overlap window.
                 _log(f"scrollable: retry scroll succeeded at frame {i}, continuing")
                 frames.append(frame)
                 _log(f"scrollable: frame {len(frames)}")
@@ -1005,9 +1061,17 @@ def _do_scrollable_capture(lx, ty, rx, by, virt_x, virt_y, scale_x, scale_y,
             _scroll_down()
             time.sleep(0.02)
         time.sleep(0.45)
+    else:
+        # Frame budget exhausted without finding the bottom. The loop's last
+        # action was a scroll — grab what it revealed instead of dropping it.
+        truncated = True
+        _log(f"scrollable: MAX_FRAMES={MAX_FRAMES} reached — page truncated")
+        time.sleep(0.5)
+        grab = ImageGrab.grab(all_screens=True)
+        frames.append(grab.crop((p_lx, p_ty, p_rx, p_by)))
 
     if not frames:
-        return None
+        return None, truncated
 
     # Scroll back to original position
     total_notches = (len(frames) - 1) * NOTCHES
@@ -1015,7 +1079,7 @@ def _do_scrollable_capture(lx, ty, rx, by, virt_x, virt_y, scale_x, scale_y,
         _scroll_up()
         time.sleep(0.01)
 
-    return frames
+    return frames, truncated
 
 
 def _stitch_frames(frames):
@@ -1031,6 +1095,7 @@ def _stitch_frames(frames):
     correct overlap length produces a near-zero normalised diff; false positives
     are much harder to fake because the ENTIRE region must match, not just a strip.
     """
+    import numpy as np
     from PIL import ImageChops, Image as _Img
 
     result = frames[0].copy()
@@ -1057,7 +1122,7 @@ def _stitch_frames(frames):
             ph = max(1, ov // SCALE)
             prev_s = result.crop((0, h - ov, w, h)).resize((sw, ph), _Img.BOX)
             nxt_s  = nxt.crop((0, 0, w, ov)).resize((sw, ph), _Img.BOX)
-            raw    = sum(ImageChops.difference(prev_s, nxt_s).convert("L").getdata())
+            raw    = int(np.asarray(ImageChops.difference(prev_s, nxt_s).convert("L")).sum(dtype=np.uint64))
             norm   = raw / (sw * ph)          # per-pixel avg diff (0–255 scale)
             if norm < best_norm:
                 best_norm, best_ov = norm, ov
@@ -1068,13 +1133,21 @@ def _stitch_frames(frames):
         for ov in range(fine_lo, fine_hi):
             prev_p = result.crop((0, h - ov, w, h))
             nxt_p  = nxt.crop((0, 0, w, ov))
-            raw    = sum(ImageChops.difference(prev_p, nxt_p).convert("L").getdata())
+            raw    = int(np.asarray(ImageChops.difference(prev_p, nxt_p).convert("L")).sum(dtype=np.uint64))
             norm   = raw / max(1, w * ov)
             if norm < best_norm:
                 best_norm, best_ov = norm, ov
 
         _log(f"stitch: overlap={best_ov}px norm_diff={best_norm:.2f} "
              f"frame_h={nxt.height} new_part_h={nxt.height - best_ov}")
+
+        # No credible seam (per-pixel avg diff should be near 0 at the true
+        # overlap; >15 means a scroll gap or animation broke the match). Trust
+        # nothing and append the WHOLE frame — duplicated rows are visible and
+        # fixable, silently dropped content is not.
+        if best_norm > 15:
+            _log("stitch: no reliable seam — appending full frame")
+            best_ov = 0
 
         new_part = nxt.crop((0, best_ov, w, nxt.height))
         if new_part.height == 0:
@@ -1088,16 +1161,102 @@ def _stitch_frames(frames):
     return result
 
 
-def _stitch_and_save(frames, file_path):
+def _stitch_and_save(frames, file_path, truncated=False):
     """Background thread: stitch frames, save, set clipboard."""
     try:
         img = _stitch_frames(frames)
-        img.save(file_path, "PNG")
-        set_clipboard_image(str(file_path))
+        _copy_and_save(img, file_path)
         _log(f"stitch saved: {file_path}")
         beep()   # fire AFTER save+clipboard — image is ready when you hear it
+        title = ("Scrollable capture saved — hit frame limit, page truncated"
+                 if truncated else "Scrollable capture saved")
+        _toast_queue.put((title, _toast_subtitle(), str(file_path)))
     except Exception:
         _log("exception in _stitch_and_save")
+
+
+def _toast_subtitle():
+    return f"Copied · Ctrl+Shift+V pastes the path ({PATH_TTL}s)"
+
+
+def _show_toast(title, subtitle, img_path=None, duration_ms=2800):
+    """Small confirmation card, bottom-right of the primary work area.
+    MUST run on the main thread (it is its own short Tk loop) — background
+    threads put (title, subtitle, img_path) on _toast_queue instead, and the
+    run_tray loop shows it. A pending capture request dismisses the toast
+    immediately so it never delays the next Ctrl+Shift+P."""
+    root = None
+    try:
+        class _R(ctypes.Structure):
+            _fields_ = [("l", ctypes.c_long), ("t", ctypes.c_long),
+                        ("r", ctypes.c_long), ("b", ctypes.c_long)]
+        wa = _R()
+        ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(wa), 0)  # SPI_GETWORKAREA
+
+        BG, BORDER = "#14151F", "#2A2C3E"
+        root = tk.Toplevel(_ui())
+        root.overrideredirect(True)
+        root.attributes("-topmost", True)
+        root.attributes("-alpha", 0.0)
+        card = tk.Frame(root, bg=BG, highlightbackground=BORDER, highlightthickness=1)
+        card.pack(fill="both", expand=True)
+        inner = tk.Frame(card, bg=BG)
+        inner.pack(fill="both", expand=True, padx=16, pady=12)
+
+        if img_path and str(img_path).lower().endswith(".png"):
+            try:
+                from PIL import ImageTk
+                im = Image.open(img_path)
+                im.thumbnail((110, 64))
+                thumb = ImageTk.PhotoImage(im)
+                lbl = tk.Label(inner, image=thumb, bg=BG, bd=0)
+                lbl.image = thumb   # keep ref alive
+                lbl.pack(side="left", padx=(0, 12))
+            except Exception:
+                pass
+
+        txt = tk.Frame(inner, bg=BG)
+        txt.pack(side="left", fill="both", expand=True)
+        tk.Label(txt, text=title, bg=BG, fg="#DEDEE4", anchor="w",
+                 font=("Segoe UI Semibold", 11)).pack(fill="x")
+        tk.Label(txt, text=subtitle, bg=BG, fg="#9A9AA5", anchor="w",
+                 font=("Segoe UI", 9)).pack(fill="x", pady=(2, 0))
+
+        root.update_idletasks()
+        w = max(root.winfo_reqwidth(), 280)
+        h = root.winfo_reqheight()
+        root.geometry(f"{w}x{h}+{wa.r - w - 16}+{wa.b - h - 16}")
+
+        done = {"v": False}
+        def _click(_e=None):
+            done["v"] = True
+            open_folder()
+        root.bind("<ButtonPress-1>", _click)
+        root.config(cursor="hand2")
+
+        total = duration_ms / 1000
+        t0 = time.monotonic()
+        while not done["v"]:
+            el = time.monotonic() - t0
+            if el >= total or not _capture_queue.empty():
+                break
+            if el < 0.15:                       # fade in
+                a = (el / 0.15) * 0.97
+            elif total - el < 0.30:             # fade out
+                a = max(0.0, (total - el) / 0.30) * 0.97
+            else:
+                a = 0.97
+            root.attributes("-alpha", a)
+            root.update()
+            time.sleep(0.016)
+    except Exception:
+        _log("exception")
+    finally:
+        try:
+            if root is not None:
+                root.destroy()
+        except Exception:
+            pass
 
 
 # ── Region recording (video / GIF) ────────────────────────────────────────────
@@ -1119,6 +1278,7 @@ def _finalize_recording(rec, mp4_temp, fmt, backdrop):
             _set_last_path(str(out))
             _log(f"record: saved {out}")
             beep()
+            _toast_queue.put(("Recording saved", _toast_subtitle(), None))
         else:
             _log("record: finalize failed")
     except Exception:
@@ -1183,17 +1343,21 @@ def _run_record(lx, ty, rx, by, virt_x, virt_y, scale_x, scale_y, fmt,
             lx - _off, ty - _off, rx + _off, by + _off,
             outline="#%02x%02x%02x" % _col, width=2))
     # Stale selection-mode key bindings would touch deleted canvas items.
-    for _seq in ("<s>", "<S>", "<f>", "<F>", "<b>", "<B>", "<r>", "<R>"):
+    for _seq in ("<s>", "<S>", "<f>", "<F>", "<b>", "<B>", "<r>", "<R>", "<Up>", "<Down>"):
         try: root.unbind(_seq)
         except Exception: pass
     root.update()
 
     # ── Floating control bar (Toplevel of the existing root) ──────────────
-    BAR_W, BAR_H = 250, 56
-    bx     = max(0, lx)
+    BAR_W, BAR_H = 300, 78
+    _scr_w = canvas.winfo_width()  or (rx + BAR_W)
+    _scr_h = canvas.winfo_height() or (by + BAR_H)
+    bx     = min(max(0, lx), max(0, _scr_w - BAR_W))   # clamp both screen edges
     by_pos = ty - BAR_H - 14
     if by_pos < 0:
         by_pos = by + 14
+    if by_pos + BAR_H > _scr_h:   # selection spans full height — overlay inside it
+        by_pos = ty + 14
 
     bar = tk.Toplevel(root)
     bar.overrideredirect(True)
@@ -1205,7 +1369,11 @@ def _run_record(lx, ty, rx, by, virt_x, virt_y, scale_x, scale_y, fmt,
                      highlightthickness=1)
     frame.pack(fill="both", expand=True)
     inner = tk.Frame(frame, bg="#0C0C12")
-    inner.pack(fill="both", expand=True, padx=12, pady=9)
+    inner.pack(fill="x", padx=14, pady=(10, 0))
+    # Space/Enter only work while the bar has focus (global stop is a pending
+    # feature) — say so, or the keys look broken when the recorded app is focused.
+    tk.Label(frame, text="Space pause · Enter stop", bg="#0C0C12",
+             fg="#616161", font=("Segoe UI", 9)).pack(side="bottom", pady=(0, 5))
 
     dot    = tk.Canvas(inner, width=14, height=14, bg="#0C0C12", highlightthickness=0)
     dot.pack(side="left", padx=(0, 8))
@@ -1221,8 +1389,8 @@ def _run_record(lx, ty, rx, by, virt_x, virt_y, scale_x, scale_y, fmt,
         s = int(s)
         return f"{s // 60}:{s % 60:02d}"
 
-    _BTN = dict(font=("Segoe UI", 10, "bold"), relief="flat", bd=0,
-                cursor="hand2", padx=12, pady=3, activeforeground="white")
+    _BTN = dict(font=("Segoe UI", 11, "bold"), relief="flat", bd=0,
+                cursor="hand2", padx=16, pady=8, activeforeground="white")
     stop_btn  = tk.Button(inner, text="Stop",  bg="#3A1414", fg="#FF6B6B",
                           activebackground="#511B1B", **_BTN)
     pause_btn = tk.Button(inner, text="Pause", bg="#1A1A22", fg="#DDDDDD",
@@ -1298,6 +1466,7 @@ def _run_record(lx, ty, rx, by, virt_x, virt_y, scale_x, scale_y, fmt,
     root.after(500, _tick)
     root.after(45, _animate_glow)
     root.mainloop()
+    st["stopping"] = True   # Esc quits without _stop(); ends the _tick/_glow timers
 
     try:
         root.destroy()
@@ -1308,8 +1477,22 @@ def _run_record(lx, ty, rx, by, virt_x, virt_y, scale_x, scale_y, fmt,
     threading.Thread(target=_finalize_recording,
                      args=(rec, mp4_temp, fmt, backdrop), daemon=True).start()
 
-# ── Global hotkey listener ────────────────────────────────────────────────────
-def start_hotkey_listener():
+# ── Ctrl+Shift+V listener ─────────────────────────────────────────────────────
+# A global keyboard hook makes every keystroke on the laptop wait for this
+# process, so it is installed only while there is a path to paste (PATH_TTL).
+_paste_listener = [None]
+
+def _start_paste_listener():
+    if _paste_listener[0] is None:
+        _paste_listener[0] = _make_paste_listener()
+        _paste_listener[0].start()
+
+def _stop_paste_listener():
+    listener, _paste_listener[0] = _paste_listener[0], None
+    if listener:
+        listener.stop()
+
+def _make_paste_listener():
     from pynput import keyboard
 
     held = set()
@@ -1337,9 +1520,6 @@ def start_hotkey_listener():
             if in_terminal and last_path:
                 path = last_path
                 _clear_last_path()
-                if _path_timer[0]:
-                    _path_timer[0].cancel()
-                    _path_timer[0] = None
                 held.clear()
                 # Empty clipboard NOW (synchronous, fires before terminal processes
                 # the key) so the terminal's own Ctrl+Shift+V paste is a no-op.
@@ -1352,8 +1532,7 @@ def start_hotkey_listener():
     def on_release(key):
         held.discard(norm(key))
 
-    with keyboard.Listener(on_press=on_press, on_release=on_release) as listener:
-        listener.join()
+    return keyboard.Listener(on_press=on_press, on_release=on_release, daemon=True)
 
 # ── System tray ───────────────────────────────────────────────────────────────
 def make_tray_icon():
@@ -1398,6 +1577,11 @@ def make_tray_icon():
 def open_folder(_icon=None, _item=None):
     os.startfile(str(SAVE_DIR))
 
+def _copy_last_path(_icon=None, _item=None):
+    """Tray: put the last capture's file path on the clipboard as text."""
+    if last_path:
+        _set_clipboard_text(last_path)
+
 def exit_tool(icon, _item):
     icon.stop()
     os._exit(0)   # cleanly terminates all threads
@@ -1416,152 +1600,43 @@ def run_tray():
     menu = pystray.Menu(
         pystray.MenuItem("Capture  (Ctrl+Shift+P)",
                          lambda i, it: _request_capture()),
+        pystray.MenuItem("Record region",
+                         lambda i, it: _request_capture("Recording")),
+        pystray.MenuItem("Scrollable capture",
+                         lambda i, it: _request_capture("Scrollable")),
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem("Copy last file path", _copy_last_path),
         pystray.MenuItem("Open Screenshots Folder", open_folder),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("Exit", exit_tool),
     )
     icon = pystray.Icon("ScreenshotTool", make_tray_icon(), "Screenshot Tool", menu)
 
-    threading.Thread(target=start_hotkey_listener,       daemon=True).start()
+    _ui()
+    import pynput.keyboard   # noqa: F401 — loaded now, not during the first capture
     threading.Thread(target=start_capture_event_watcher, daemon=True).start()
 
     # Pystray runs in a background thread so the main thread stays free for tkinter
     threading.Thread(target=icon.run, daemon=True).start()
 
     # Main thread: drives all tkinter UI — required by tkinter's thread model
+    captured = False
     while True:
         try:
-            _capture_queue.get(timeout=0.3)
-            do_capture()
+            mode = _capture_queue.get(timeout=0.3)
+            do_capture(mode if isinstance(mode, str) else "Single")
+            captured = True
+        except queue.Empty:
+            _ui().update()
+            if captured:
+                # The overlay's callbacks and full-screen images reference each
+                # other, so only a collection frees them (~80 MB per capture).
+                gc.collect()
+                captured = False
+        try:
+            _show_toast(*_toast_queue.get_nowait())
         except queue.Empty:
             pass
-
-# ── Tool exe builder (proper name + icon in Task Manager) ─────────────────────
-def _embed_icon_in_exe(exe_path: str, ico_path: str):
-    """Embed an .ico file as RT_ICON/RT_GROUP_ICON resources in a Windows PE exe."""
-    import struct
-    try:
-        import win32api, win32con
-    except ImportError:
-        return
-    with open(ico_path, 'rb') as f:
-        ico = f.read()
-    _, ico_type, count = struct.unpack_from('<HHH', ico, 0)
-    if ico_type != 1:
-        return
-    imgs = []
-    for i in range(count):
-        o = 6 + i * 16
-        w, h, cc, _, pl, bpp, sz, off = struct.unpack_from('<BBBBHHII', ico, o)
-        imgs.append((w, h, cc, pl, bpp, sz, ico[off:off + sz]))
-    grp = struct.pack('<HHH', 0, 1, count)
-    for idx, (w, h, cc, pl, bpp, sz, _) in enumerate(imgs):
-        grp += struct.pack('<BBBBHHIH', w, h, cc, 0, pl, bpp, sz, idx + 1)
-    hU = win32api.BeginUpdateResource(exe_path, False)
-    for idx, (*_, data) in enumerate(imgs):
-        win32api.UpdateResource(hU, win32con.RT_ICON, idx + 1, data)
-    win32api.UpdateResource(hU, win32con.RT_GROUP_ICON, 1, grp)
-    win32api.EndUpdateResource(hU, False)
-
-def _patch_ver_info(raw: bytes, patches: dict) -> bytes:
-    """Patch string values in a VS_VERSIONINFO binary resource."""
-    import struct
-    def rdwstr(b, o):
-        e = o
-        while e + 1 < len(b) and (b[e] or b[e + 1]):
-            e += 2
-        try:    s = b[o:e].decode('utf-16-le')
-        except: s = ''
-        return s, e + 2
-    def rebuild(b, o):
-        if o + 6 > len(b): return b''
-        s = o
-        wl, wvl, wt = struct.unpack_from('<HHH', b, o)
-        if wl == 0: return b''
-        o += 6
-        key, o = rdwstr(b, o)
-        o = (o + 3) & ~3
-        vbytes = b[o: o + (wvl if wt == 0 else wvl * 2)]
-        o += len(vbytes)
-        o = (o + 3) & ~3
-        ke = (key + '\x00').encode('utf-16-le')
-        if wt == 1 and key in patches:
-            ve = (patches[key] + '\x00').encode('utf-16-le')
-            out = struct.pack('<HHH', 0, len(ve) // 2, 1) + ke
-            while len(out) % 4: out += b'\x00'
-            out += ve
-            while len(out) % 4: out += b'\x00'
-        else:
-            kids, co = b'', o
-            while co < s + wl:
-                if co + 2 > len(b): break
-                cl = struct.unpack_from('<H', b, co)[0]
-                if cl == 0: break
-                kids += rebuild(b, co)
-                co = (co + cl + 3) & ~3
-            out = struct.pack('<HHH', 0, wvl, wt) + ke
-            while len(out) % 4: out += b'\x00'
-            out += vbytes
-            while len(out) % 4: out += b'\x00'
-            out += kids
-            while len(out) % 4: out += b'\x00'
-        return struct.pack('<H', len(out)) + out[2:]
-    return rebuild(raw, 0)
-
-def _set_exe_description(exe_path: str, name: str):
-    """Update FileDescription, InternalName, OriginalFilename, ProductName in a PE exe."""
-    try:
-        import win32api, win32con
-    except ImportError:
-        return
-    h = win32api.LoadLibraryEx(exe_path, 0, win32con.LOAD_LIBRARY_AS_DATAFILE)
-    try:
-        res_names = win32api.EnumResourceNames(h, win32con.RT_VERSION)
-        res_langs = win32api.EnumResourceLanguages(h, win32con.RT_VERSION, res_names[0])
-        raw = bytes(win32api.LoadResource(h, win32con.RT_VERSION, res_names[0], res_langs[0]))
-    finally:
-        win32api.FreeLibrary(h)
-    new_raw = _patch_ver_info(raw, {
-        "FileDescription":  name,
-        "InternalName":     name,
-        "OriginalFilename": f"{name}.exe",
-        "ProductName":      name,
-    })
-    hU = win32api.BeginUpdateResource(exe_path, False)
-    win32api.UpdateResource(hU, win32con.RT_VERSION, res_names[0], new_raw)
-    win32api.EndUpdateResource(hU, False)
-
-def _ensure_tool_exe(tool_name: str, ico_path=None) -> Path:
-    """Create/refresh a renamed pythonw.exe in the Python dir with custom icon + description."""
-    import shutil
-    python_dir = Path(sys.executable).parent
-    python_exe = python_dir / "pythonw.exe"
-    tool_exe   = python_dir / f"{tool_name}.exe"
-    ico        = Path(ico_path) if ico_path else None
-    needs = (
-        not tool_exe.exists()
-        or python_exe.stat().st_mtime > tool_exe.stat().st_mtime
-        or (ico and ico.exists() and ico.stat().st_mtime > tool_exe.stat().st_mtime)
-    )
-    if not needs and tool_exe.exists():
-        try:
-            import win32api
-            vinfo = win32api.GetFileVersionInfo(str(tool_exe), r'\VarFileInfo\Translation')
-            for _lang, _cp in vinfo:
-                _desc = win32api.GetFileVersionInfo(str(tool_exe), f'\\StringFileInfo\\{_lang:04x}{_cp:04x}\\FileDescription')
-                if _desc and 'Python' in _desc:
-                    needs = True
-                    break
-        except Exception:
-            pass
-    if needs:
-        shutil.copy2(str(python_exe), str(tool_exe))
-        if ico and ico.exists():
-            try:   _embed_icon_in_exe(str(tool_exe), str(ico))
-            except Exception: pass
-        try:   _set_exe_description(str(tool_exe), tool_name)
-        except Exception: pass
-    return tool_exe
 
 # ── Startup shortcut ──────────────────────────────────────────────────────────
 def _set_lnk_aumid(lnk_path: str, aumid: str):
@@ -1628,27 +1703,43 @@ def _set_lnk_aumid(lnk_path: str, aumid: str):
 def ensure_startup():
     """Create/refresh both .lnk files and embed the AppUserModelID in each.
 
-    ScreenshotTool.lnk  (Startup folder) — autostart at login
-    Screenshot Tool.lnk (Programs folder) — what Windows Search surfaces
+    ScreenshotTool.lnk  (Startup folder) — starts the launcher at login
+    Screenshot Tool.lnk (Programs folder) — what Windows Search surfaces. It
+    passes --capture, so clicking it captures instead of just idling.
 
-    Both must carry the same AppUserModelID so Windows never confuses this
-    app with another pythonw.exe process (e.g. another Python tray tool).
+    Both carry the same AppUserModelID so Windows never confuses this app
+    with another pythonw.exe process (e.g. another Python tray tool).
     """
     appdata  = Path(os.environ["APPDATA"]) / "Microsoft" / "Windows" / "Start Menu" / "Programs"
     startup  = appdata / "Startup"
     launcher = Path(__file__).parent / "launcher.py"
-    # WDAC-safe: use the original signed pythonw.exe, never a renamed copy.
+    # Use the original signed pythonw.exe, never a renamed copy.
     tool_exe = Path(sys.executable).parent / "pythonw.exe"
     icon     = Path(__file__).parent / "icon.ico"
 
-    def _write_lnk(lnk_path: Path, description: str):
+    def _lnk_fresh(lnk: Path) -> bool:
+        try:
+            m = lnk.stat().st_mtime
+            return (m > launcher.stat().st_mtime
+                    and m > tool_exe.stat().st_mtime
+                    and (not icon.exists() or m > icon.stat().st_mtime))
+        except OSError:
+            return False
+
+    # Links newer than everything they point at → nothing to refresh;
+    # skips a PowerShell spawn on every start.
+    lnk_startup, lnk_programs = startup / "ScreenshotTool.lnk", appdata / "Screenshot Tool.lnk"
+    if _lnk_fresh(lnk_programs):
+        return      # a deleted Startup link stays deleted
+
+    def _write_lnk(lnk_path: Path, description: str, args: str = ""):
         ps1 = Path(os.environ["TEMP"]) / "make_ss_shortcut.ps1"
         icon_arg = f'$s.IconLocation = @"\n{icon},0\n"@\n' if icon.exists() else ""
         ps1.write_text(
             f'$ws = New-Object -ComObject WScript.Shell\n'
             f'$s = $ws.CreateShortcut(@"\n{lnk_path}\n"@)\n'
             f'$s.TargetPath = @"\n{tool_exe}\n"@\n'
-            f'$s.Arguments = @"\n"{launcher}"\n"@\n'
+            f'$s.Arguments = @"\n"{launcher}"{args}\n"@\n'
             f'$s.WorkingDirectory = @"\n{launcher.parent}\n"@\n'
             f'$s.Description = "{description}"\n'
             f'{icon_arg}'
@@ -1662,16 +1753,23 @@ def ensure_startup():
                  "-ExecutionPolicy", "Bypass", "-File", str(ps1)],
                 capture_output=True,
                 timeout=30,  # startup .lnk write must never hang the boot path
+                # -WindowStyle Hidden does NOT stop the window: this runs under pythonw
+                # (no console of its own), so powershell allocates a fresh console host
+                # before it can apply the style. CREATE_NO_WINDOW is the only fix -- and
+                # this one fires at LOGON, the worst possible moment to flash.
+                creationflags=0x08000000,   # CREATE_NO_WINDOW
             )
         except Exception as e:
             _log(f"_write_lnk: {e}")
         _set_lnk_aumid(str(lnk_path), APP_USER_MODEL_ID)
 
-    _write_lnk(startup / "ScreenshotTool.lnk",    "Screenshot Tool launcher")
-    _write_lnk(appdata / "Screenshot Tool.lnk",   "Screenshot Tool - Ctrl+Shift+P to capture")
+    _write_lnk(lnk_startup, "Screenshot Tool launcher")
+    _write_lnk(lnk_programs, "Screenshot Tool - Ctrl+Shift+P to capture",
+               args=" --capture")
 
 # ── Entry point ───────────────────────────────────────────────────────────────
 if __name__ == "__main__":
+    use_normal_priority()
     try:
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID)
     except Exception:
@@ -1691,6 +1789,7 @@ if __name__ == "__main__":
     # Top-level crash handler — pythonw has no stderr, so without this a
     # crash in tray setup/loop vanishes without a trace.
     try:
+        _rotate_log(os.path.join(os.environ["TEMP"], "screenshot_tool.log"))
         ensure_startup()
         run_tray()
     except Exception:
