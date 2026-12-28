@@ -53,7 +53,7 @@ venv\Scripts\pythonw.exe launcher.py
 | Capture overlay | R | Step through the locked aspect ratios |
 | Capture overlay | Enter or Space | Confirm the selection (Enter only, when recording) |
 | Capture overlay | Esc | Close an open list, else cancel |
-| While recording | Pause / Stop buttons | Shown outside the recorded region; Space pauses and Enter stops while the bar has focus |
+| While recording | Pause / Stop buttons | The bar stays outside the recorded area when there is room; Space pauses and Enter stops while it has focus (the key caps fade when it has not) |
 
 ## Config
 

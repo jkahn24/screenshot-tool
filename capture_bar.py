@@ -106,6 +106,11 @@ def _icon(name, k, col=WHITE, size=22):
                 p.line((x, 9.3), (x, 12.7), fill=col)
         elif name == "chevron":
             p.line((4.4, 7.7), (11, 14.3), (17.6, 7.7), fill=SOFT, w=3.4)
+        elif name == "Pause":
+            p.line((7.4, 5), (7.4, 17), fill=col, w=3), p.line((14.6, 5), (14.6, 17), fill=col, w=3)
+        elif name == "Resume":
+            p.d.polygon([v * p.u for v in (7, 4.5, 17.5, 11, 7, 17.5)], fill=col)
+            p.line((7, 4.5), (17.5, 11), (7, 17.5), (7, 4.5), fill=col)
         elif name == "check":
             p.line((4, 11.7), (9, 16.5), (18, 6.2), fill=BLUE, w=2.9)
         else:                                                   # a ratio, "16:9"
@@ -129,7 +134,7 @@ def _text(s, k, size=14, bold=False, col=WHITE):
 
 
 def _key(s, k, col=SOFT, line=(255, 255, 255, 72)):
-    """A key cap: S, R, F, B, or the Enter arrow."""
+    """A key cap: S, R, F, B, Space, or the Enter arrow."""
     key = ("key", s, k, col)
     if key not in _pics:
         t = None if s == "enter" else _text(s, k, 11, True, col)
@@ -154,6 +159,17 @@ def _row(parts, k):
         im.alpha_composite(p, (x, (h - p.height) // 2))
         x += p.width + round(g * k)
     return im
+
+
+def _dot(k, col=(229, 72, 77), square=False):
+    """Record dot, or the stop square."""
+    key = ("dot", k, col, square)
+    if key not in _pics:
+        n = round(10 * k)
+        im = Image.new("RGBA", (n * SS,) * 2, col + (0,))
+        ImageDraw.Draw(im).rounded_rectangle((0, 0, n * SS - 1, n * SS - 1), (2 if square else 5) * k * SS, fill=col + (255,))
+        _pics[key] = im.resize((n, n), Image.BOX)
+    return _pics[key]
 
 
 class _Island:
@@ -233,23 +249,32 @@ class CaptureBar:
                 if i == "mode":
                     rows.append([])
         if self.has_area():
-            rec = self.sec["mode"][4]() == 2
-            ink, dot = (29, 31, 36, 255), Image.new("RGBA", (round(10 * k),) * 2, (0, 0, 0, 0))
-            if rec:
-                big = Image.new("RGBA", (dot.width * SS,) * 2, (229, 72, 77, 0))
-                ImageDraw.Draw(big).ellipse((0, 0, big.width - 1, big.height - 1), fill=(229, 72, 77, 255))
-                dot = big.resize(dot.size, Image.BOX)
-            im = _row(([(dot, 8)] if rec else []) + [(_text("Record" if rec else "Capture", k, 13, True, ink), 8),
-                                                     (_key("enter", k, (75, 79, 88, 255), (29, 31, 36, 77)), 0)], k)
-            w, h = im.width + round(22 * k), round(28 * k)
-            b = Image.new("RGBA", (w * SS, h * SS), (255, 255, 255, 0))
-            ImageDraw.Draw(b).rounded_rectangle((0, 0, w * SS - 1, h * SS - 1), 7 * k * SS, fill=(255, 255, 255, 237))
-            b = b.resize((w, h), Image.BOX)
-            b.alpha_composite(im, (round(11 * k), (h - im.height) // 2))
-            rows.append([("go", b, w / k + 8)])
+            rows.append([self._go("Record", _dot(k)) if self.sec["mode"][4]() == 2 else self._go("Capture")])
         else:
             im = _text("Drag an area", k, 14, False, SOFT)
             rows.append([("hint", im, im.width / k + 18)])
+        self._lay(rows)
+        if self.menu:
+            if self.sec[self.menu][6]():
+                self._draw_list()
+            else:
+                self.close()
+
+    def _go(self, label, mark=None, enter=(75, 79, 88, 255)):
+        """The white button: its cell for _lay."""
+        k = self.k
+        im = _row(([(mark, 8)] if mark else []) + [(_text(label, k, 13, True, (29, 31, 36, 255)), 8),
+                                                   (_key("enter", k, enter, enter[:3] + (77,)), 0)], k)
+        w, h = im.width + round(22 * k), round(28 * k)
+        b = Image.new("RGBA", (w * SS, h * SS), (255, 255, 255, 0))
+        ImageDraw.Draw(b).rounded_rectangle((0, 0, w * SS - 1, h * SS - 1), 7 * k * SS, fill=(255, 255, 255, 237))
+        b = b.resize((w, h), Image.BOX)
+        b.alpha_composite(im, (round(11 * k), (h - im.height) // 2))
+        return "go", b, w / k + 8
+
+    def _lay(self, rows):
+        """Islands from rows of (name, content, width), side by side."""
+        k = self.k
         old = {i.cells[0][0]: i for i in self.isl}
         self.isl = []
         for r in rows:
@@ -274,11 +299,6 @@ class CaptureBar:
             x += i.w + GAP
         self.w = x - GAP
         self.place()
-        if self.menu:
-            if self.sec[self.menu][6]():
-                self._draw_list()
-            else:
-                self.close()
 
     def _spot(self, side):
         l, t, r, b = self.area
@@ -576,3 +596,44 @@ class CaptureBar:
         else:
             self._choose(self.lit)
         return True
+
+
+class RecordBar(CaptureBar):
+    """The same bar while recording: time, Pause, Stop. It takes the capture bar's place on screen,
+    and moves only when that would put it over the filmed area."""
+    def __init__(self, was, rect, on_pause, on_stop):
+        self.c, self.k, self.glass, self.area, self.side = was.c, was.k, was.glass, was.area, was.side
+        self.sec, self.isl, self.rect, self.on_pause, self.on_go = {}, [], rect, on_pause, on_stop
+        self.menu = self.lit = self.over = self.held = self.job = None
+        self.clock, self.paused, self.lamp, self.keys = "0:00", False, True, True
+        self.list_item = self.c.create_image(0, 0, anchor="nw", state="hidden")
+        self.refresh()
+
+    def refresh(self):
+        k = self.k
+        lamp = _dot(k, (251, 191, 36) if self.paused else (255, 84, 84) if self.lamp else (96, 40, 46))
+        # digit by digit: ten pictures to keep, and each as wide as the widest, so the bar never moves
+        wide = max(_text(d, k, 14, True).width for d in "0123456789")
+        clock = _row([(im, 0 if c == ":" else (wide - im.width) / k) for c in self.clock for im in [_text(c, k, 14, True)]], k)
+        what = "Resume" if self.paused else "Pause"
+        # the keys work only while the overlay has the keyboard: their caps fade when it has not
+        pause = _row([(_icon(what, k, size=18), 7), (_text(what, k, 14), (_text("Resume", k, 14).width - _text(what, k, 14).width) / k + 8),
+                      (_key("Space", k, *(() if self.keys else ((255, 255, 255, 70), (255, 255, 255, 30)))), 0)], k)
+        self._lay([[("hint", _row([(lamp, 9), (clock, 0)], k), clock.width / k + 41)],
+                   [("pause", pause, pause.width / k + 22)],
+                   [self._go("Stop", _dot(k, square=True), (75, 79, 88, 255) if self.keys else (185, 187, 191, 255))]])
+
+    def place(self):
+        """Where the capture bar was; else the other edge, else a top corner, else over the area."""
+        (l, t, r, b), (lx, ty, rx, by), k = self.area, self.rect, self.k
+        w, h, edge = round(self.w * k), round(H * k), 16          # edge: the glow around the area
+        other = "bottom" if self.side == "top" else "top"
+        spots = [self._spot(self.side), self._spot(other), (l + 36, t + 36), (r - 36 - w, t + 36)]
+        self.x, self.y = next(((x, y) for x, y in spots if x >= rx + edge or x + w <= lx - edge or y >= by + edge or y + h <= ty - edge), spots[0])
+        for i in self.isl:
+            self._paint(i)
+
+    def release(self, x, y):
+        if self.held == "pause" and self._cell(x, y) == "pause":
+            self.on_pause()
+        return super().release(x, y)

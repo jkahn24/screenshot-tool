@@ -908,7 +908,7 @@ def _run_capture(initial_mode="Single"):
         # Keep the overlay alive — _run_record reuses it (dim surround + a
         # transparent live hole over the region) and destroys it when done.
         _run_record(lx, ty, rx, by, virt_x, virt_y, scale_x, scale_y, fmt,
-                    state.get("backdrop", True), root, canvas, dimmed_tk, display_img)
+                    state.get("backdrop", True), root, canvas, dimmed_tk, display_img, bar)
         return
     else:
         try: root.destroy()
@@ -1286,7 +1286,7 @@ def _finalize_recording(rec, mp4_temp, fmt, backdrop):
 
 
 def _run_record(lx, ty, rx, by, virt_x, virt_y, scale_x, scale_y, fmt,
-                backdrop, root, canvas, dimmed_tk, display_img=None):
+                backdrop, root, canvas, dimmed_tk, display_img, bar):
     """Record the selected region to MP4/GIF, keeping the existing overlay up.
 
     The dimmed selection overlay stays on screen for the whole recording: the
@@ -1294,8 +1294,8 @@ def _run_record(lx, ty, rx, by, virt_x, virt_y, scale_x, scale_y, fmt,
     technique as Scrollable capture) so the surroundings stay dimmed and you can
     see exactly what is being filmed. When a backdrop is selected, its gradient
     frame is drawn AROUND the hole (centre = the live hole) so the look you framed
-    in the preview persists while recording; a small control bar (timer +
-    Pause/Stop) floats outside the region. When recording ends the overlay is
+    in the preview persists while recording; the bar stays outside the region
+    and shows the time, Pause and Stop. When recording ends the overlay is
     destroyed. gdigrab films only the hole rectangle, so neither the dim surround,
     the gradient padding, nor the glow ever appear in the raw capture — the real
     rounded backdrop is composited in finalize().
@@ -1348,55 +1348,11 @@ def _run_record(lx, ty, rx, by, virt_x, virt_y, scale_x, scale_y, fmt,
         except Exception: pass
     root.update()
 
-    # ── Floating control bar (Toplevel of the existing root) ──────────────
-    BAR_W, BAR_H = 300, 78
-    _scr_w = canvas.winfo_width()  or (rx + BAR_W)
-    _scr_h = canvas.winfo_height() or (by + BAR_H)
-    bx     = min(max(0, lx), max(0, _scr_w - BAR_W))   # clamp both screen edges
-    by_pos = ty - BAR_H - 14
-    if by_pos < 0:
-        by_pos = by + 14
-    if by_pos + BAR_H > _scr_h:   # selection spans full height — overlay inside it
-        by_pos = ty + 14
-
-    bar = tk.Toplevel(root)
-    bar.overrideredirect(True)
-    bar.attributes("-topmost", True)
-    bar.configure(bg="#0C0C12")
-    bar.geometry(f"{BAR_W}x{BAR_H}+{bx + virt_x}+{by_pos + virt_y}")
-
-    frame = tk.Frame(bar, bg="#0C0C12", highlightbackground="#33333D",
-                     highlightthickness=1)
-    frame.pack(fill="both", expand=True)
-    inner = tk.Frame(frame, bg="#0C0C12")
-    inner.pack(fill="x", padx=14, pady=(10, 0))
-    # Space/Enter only work while the bar has focus (global stop is a pending
-    # feature) — say so, or the keys look broken when the recorded app is focused.
-    tk.Label(frame, text="Space pause · Enter stop", bg="#0C0C12",
-             fg="#616161", font=("Segoe UI", 9)).pack(side="bottom", pady=(0, 5))
-
-    dot    = tk.Canvas(inner, width=14, height=14, bg="#0C0C12", highlightthickness=0)
-    dot.pack(side="left", padx=(0, 8))
-    dot_id = dot.create_oval(2, 2, 12, 12, fill="#FF453A", outline="")
-
-    tlabel = tk.Label(inner, text="0:00", bg="#0C0C12", fg="white",
-                      font=("Segoe UI", 13, "bold"), width=5, anchor="w")
-    tlabel.pack(side="left")
-
-    st = {"sec": 0.0, "t0": None, "paused": False, "stopping": False, "blink": True}
+    st = {"sec": 0.0, "t0": None, "paused": False, "stopping": False}
 
     def _fmt_secs(s):
         s = int(s)
         return f"{s // 60}:{s % 60:02d}"
-
-    _BTN = dict(font=("Segoe UI", 11, "bold"), relief="flat", bd=0,
-                cursor="hand2", padx=16, pady=8, activeforeground="white")
-    stop_btn  = tk.Button(inner, text="Stop",  bg="#3A1414", fg="#FF6B6B",
-                          activebackground="#511B1B", **_BTN)
-    pause_btn = tk.Button(inner, text="Pause", bg="#1A1A22", fg="#DDDDDD",
-                          activebackground="#2A2A33", **_BTN)
-    stop_btn.pack(side="right", padx=(6, 0))
-    pause_btn.pack(side="right")
 
     def _tick():
         if st["stopping"]:
@@ -1405,12 +1361,8 @@ def _run_record(lx, ty, rx, by, virt_x, virt_y, scale_x, scale_y, fmt,
             now = time.monotonic()
             st["sec"] += now - st["t0"]
             st["t0"] = now
-        tlabel.config(text=_fmt_secs(st["sec"]))
-        if st["paused"]:
-            dot.itemconfig(dot_id, fill="#FFD60A")          # solid amber = paused
-        else:
-            st["blink"] = not st["blink"]
-            dot.itemconfig(dot_id, fill="#FF453A" if st["blink"] else "#5A1714")
+        bar.clock, bar.lamp = _fmt_secs(st["sec"]), not bar.lamp
+        bar.refresh()
         try:
             root.after(500, _tick)
         except Exception:
@@ -1423,11 +1375,11 @@ def _run_record(lx, ty, rx, by, virt_x, virt_y, scale_x, scale_y, fmt,
             rec.resume()
             st["paused"] = False
             st["t0"] = time.monotonic()
-            pause_btn.config(text="Pause")
         else:
             rec.pause()
             st["paused"] = True
-            pause_btn.config(text="Resume")
+        bar.paused = st["paused"]
+        bar.refresh()
 
     def _stop(event=None):
         if st["stopping"]:
@@ -1453,13 +1405,29 @@ def _run_record(lx, ty, rx, by, virt_x, virt_y, scale_x, scale_y, fmt,
         try: root.after(45, _animate_glow)
         except Exception: pass
 
-    stop_btn.config(command=_stop)
-    pause_btn.config(command=_toggle_pause)
-    for _w in (root, bar):
-        _w.bind("<Return>", _stop)
-        _w.bind("<Escape>", _stop)
-        _w.bind("<space>",  _toggle_pause)
-    bar.focus_force()
+    # ── The bar stays where it was: time, Pause and Stop ──────────────────
+    from capture_bar import RecordBar
+    bar = RecordBar(bar, (lx, ty, rx, by), _toggle_pause, _stop)
+
+    def _press(e):
+        root.focus_force()          # Space and Enter work again after a click on the bar
+        bar.press(e.x, e.y)
+
+    def _focus(on):
+        bar.keys = on
+        bar.refresh()
+
+    canvas.bind("<ButtonPress-1>",   _press)
+    canvas.bind("<B1-Motion>",       lambda e: None)
+    canvas.bind("<ButtonRelease-1>", lambda e: bar.release(e.x, e.y))
+    canvas.bind("<Motion>",          lambda e: canvas.config(cursor=bar.motion(e.x, e.y) or "arrow"))
+    canvas.config(cursor="arrow")
+    root.bind("<FocusIn>",  lambda e: _focus(True))
+    root.bind("<FocusOut>", lambda e: _focus(False))
+    root.bind("<Return>", _stop)
+    root.bind("<Escape>", _stop)
+    root.bind("<space>",  _toggle_pause)
+    root.focus_force()
 
     rec.start()
     st["t0"] = time.monotonic()
@@ -1467,6 +1435,7 @@ def _run_record(lx, ty, rx, by, virt_x, virt_y, scale_x, scale_y, fmt,
     root.after(45, _animate_glow)
     root.mainloop()
     st["stopping"] = True   # Esc quits without _stop(); ends the _tick/_glow timers
+    bar.stop()
 
     try:
         root.destroy()
